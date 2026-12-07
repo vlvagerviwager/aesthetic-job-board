@@ -1004,54 +1004,96 @@ export async function fetchReapListings(boardUrl: string): Promise<JobListing[]>
   return collectedJobs;
 }
 
-export async function fetchFeeldListings(boardUrl: string): Promise<JobListing[]> {
-  console.log(`Fetching Feeld jobs from ${boardUrl}`);
-  const html = await fetchTextWithTimeout(boardUrl);
-  const root = cheerio.load(html);
-  const jobUrls: string[] = [];
-  root("a[href*='feeldco.workable.com/jobs/']").each((_index, element) => {
-    const href = root(element).attr("href") ?? "";
-    if (href && !jobUrls.includes(href)) {
-      jobUrls.push(href);
+const WORKABLE_WIDGET_API_URL = "https://apply.workable.com/api/v1/widget/accounts";
+const FEELD_WORKABLE_ACCOUNT = "feeldco";
+const WORKABLE_SUMMARY_MAX_LENGTH = 500;
+
+export interface WorkableJob {
+  title?: string;
+  shortcode?: string;
+  url?: string;
+  shortlink?: string;
+  description?: string;
+  telecommuting?: boolean;
+  published_on?: string;
+  created_at?: string;
+  city?: string;
+  country?: string;
+  state?: string;
+  locations?: Array<{ city?: string; region?: string; country?: string }>;
+}
+
+export function mapWorkableJobToListing(
+  job: WorkableJob,
+  source: SourceId,
+  organisation: string,
+): JobListing | null {
+  const shortcode = normalizeText(job.shortcode);
+  const titleText = normalizeText(job.title);
+  const detailUrl = normalizeText(job.url) || normalizeText(job.shortlink);
+  if (shortcode === "" || titleText === "" || detailUrl === "") {
+    return null;
+  }
+  const safeUrl = asSafeHttpUrl(detailUrl, "");
+  if (safeUrl === "") {
+    return null;
+  }
+  const locationParts: string[] = [];
+  const rawLocationParts = (job.locations ?? []).flatMap((location) => [
+    location.city,
+    location.region,
+    location.country,
+  ]);
+  for (const rawPart of [...rawLocationParts, job.city, job.state, job.country]) {
+    const locationPart = normalizeText(rawPart);
+    if (
+      locationPart === "" ||
+      locationParts.some((existingPart) => existingPart.toLowerCase() === locationPart.toLowerCase())
+    ) {
+      continue;
     }
+    locationParts.push(locationPart);
+  }
+  if (job.telecommuting === true && locationParts.some((part) => /\bremote\b/i.test(part)) === false) {
+    locationParts.push("Remote");
+  }
+  const locationRaw = locationParts.length > 0 ? locationParts.join(", ") : "Remote";
+  const descriptionText = stripHtmlTags(job.description ?? "");
+  const summaryText =
+    descriptionText.length > WORKABLE_SUMMARY_MAX_LENGTH
+      ? `${descriptionText.slice(0, WORKABLE_SUMMARY_MAX_LENGTH).trimEnd()}…`
+      : descriptionText;
+  const postedDate = parseIsoDateOrNow(job.published_on ?? job.created_at ?? "");
+  return buildJobListing({
+    id: `${source}-${shortcode}`,
+    source,
+    title: titleText,
+    url: safeUrl,
+    organisation,
+    locationRaw,
+    summary: summaryText === "" ? organisation : summaryText,
+    postedDate,
+    closingDate: postedDate,
+    workMode: job.telecommuting === true ? "remote" : detectWorkMode(locationRaw, titleText, summaryText),
   });
-  if (jobUrls.length === 0) {
-    throw new Error(`Feeld page returned no usable listings (${boardUrl}).`);
+}
+
+export async function fetchFeeldListings(boardUrl: string): Promise<JobListing[]> {
+  const apiUrl = `${WORKABLE_WIDGET_API_URL}/${FEELD_WORKABLE_ACCOUNT}?details=true`;
+  console.log(`Fetching Feeld jobs from Workable API`);
+  const responseText = await fetchTextWithTimeout(apiUrl);
+  let payload: { jobs?: WorkableJob[] };
+  try {
+    payload = JSON.parse(responseText) as typeof payload;
+  } catch {
+    throw new Error(`Workable API for Feeld did not return JSON (${apiUrl}). The board may have moved; check ${boardUrl}.`);
   }
-  const collectedJobs: JobListing[] = [];
-  for (const jobUrl of jobUrls) {
-    if (collectedJobs.length >= MAX_JOBS_PER_SOURCE) {
-      break;
-    }
-    try {
-      const detailHtml = await fetchTextWithTimeout(jobUrl);
-      const titleMatch = detailHtml.match(/<meta[^>]*property="og:title"[^>]*content="([^"]+)"/i);
-      const title = titleMatch?.[1]?.replace(/ - Feeld$/, "").trim() ?? "";
-      if (!title) {
-        continue;
-      }
-      const descMatch = detailHtml.match(/<meta[^>]*property="og:description"[^>]*content="([^"]+)"/i);
-      const description = descMatch?.[1] ?? "";
-      collectedJobs.push(
-        buildJobListing({
-          id: `feeld-${jobUrl.split("/").pop() ?? Date.now()}`,
-          source: "feeld",
-          title,
-          url: jobUrl,
-          organisation: "",
-          locationRaw: "",
-          summary: description,
-          postedDate: new Date().toISOString(),
-          workMode: "onsite",
-        }),
-      );
-    } catch (error) {
-      console.warn(`Could not fetch Feeld detail page ${jobUrl}`, error);
-    }
-    await sleepMilliseconds(DELAY_BETWEEN_PAGES_MS);
+  if (Array.isArray(payload.jobs) === false) {
+    throw new Error(`Workable API for Feeld returned no job list (${apiUrl}). The board may have changed.`);
   }
+  const collectedJobs = collectJobsCapped(payload.jobs, (job) => mapWorkableJobToListing(job, "feeld", "Feeld"));
   if (collectedJobs.length === 0) {
-    throw new Error(`Feeld page returned no usable listings (${boardUrl}).`);
+    throw new Error(`Workable API for Feeld returned no usable listings (${apiUrl}).`);
   }
   return collectedJobs;
 }

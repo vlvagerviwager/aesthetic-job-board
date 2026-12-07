@@ -437,31 +437,58 @@ describe("fetchReapListings", () => {
 });
 
 describe("fetchFeeldListings", () => {
-  test("parses Feeld career page links and fetches details", async () => {
-    const mockMainPage = `<html><body>
-      <a href="https://feeldco.workable.com/jobs/123">Director of Global Markets</a>
-      <a href="https://feeldco.workable.com/jobs/456">VP of Growth</a>
-    </body></html>`;
-    const mockJobPage = `<html><head>
-      <meta property="og:title" content="Director of Global Markets - Feeld">
-      <meta property="og:description" content="We are looking for a Director">
-    </head></html>`;
-    let fetchCount = 0;
+  test("fetches jobs from the Workable widget API", async () => {
+    const mockPayload = {
+      name: "Feeld",
+      jobs: [
+        {
+          title: "Director of Global Markets",
+          shortcode: "123",
+          url: "https://apply.workable.com/j/123",
+          description: "<p>We are looking for a Director</p>",
+          telecommuting: true,
+          published_on: "2026-12-03",
+          locations: [{ city: "New York", region: "New York", country: "United States" }],
+        },
+        {
+          title: "VP of Growth",
+          shortcode: "456",
+          url: "https://apply.workable.com/j/456",
+          description: "<p>Lead growth</p>",
+          telecommuting: false,
+          published_on: "2026-12-01",
+          city: "London",
+          country: "United Kingdom",
+        },
+      ],
+    };
+    const requestedUrls: string[] = [];
     const jobs = await withMockedFetch(
-      () => {
-        fetchCount += 1;
-        if (fetchCount === 1) {
-          return new Response(mockMainPage, { headers: { "content-type": "text/html" } });
-        }
-        return new Response(mockJobPage, { headers: { "content-type": "text/html" } });
+      (input) => {
+        requestedUrls.push(String(input));
+        return new Response(JSON.stringify(mockPayload), { headers: { "content-type": "application/json" } });
       },
       () => fetchFeeldListings("https://feeld.co/careers"),
     );
+    expect(requestedUrls).toEqual(["https://apply.workable.com/api/v1/widget/accounts/feeldco?details=true"]);
     expect(jobs).toHaveLength(2);
     expect(jobs[0]?.title).toBe("Director of Global Markets");
     expect(jobs[0]?.source).toBe("feeld");
-    expect(jobs[0]?.url).toBe("https://feeldco.workable.com/jobs/123");
+    expect(jobs[0]?.id).toBe("feeld-123");
+    expect(jobs[0]?.url).toBe("https://apply.workable.com/j/123");
     expect(jobs[0]?.summary).toBe("We are looking for a Director");
+    expect(jobs[0]?.locationRaw).toBe("New York, United States, Remote");
+    expect(jobs[0]?.workMode).toBe("remote");
+    expect(jobs[1]?.locationRaw).toBe("London, United Kingdom");
+  });
+
+  test("throws when the Workable API returns no usable listings", async () => {
+    await expect(
+      withMockedFetch(
+        () => new Response(JSON.stringify({ jobs: [] }), { headers: { "content-type": "application/json" } }),
+        () => fetchFeeldListings("https://feeld.co/careers"),
+      ),
+    ).rejects.toThrow(/no usable listings/);
   });
 });
 
