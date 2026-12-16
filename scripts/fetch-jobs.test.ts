@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildJobListing,
+  DEFAULT_BOARD_URLS,
   extractSalaryFromDetail,
+  fetchAshbyBoardListings,
   fetchCoreweaveListings,
   fetchFeeldListings,
+  fetchGreenhouseBoardListings,
   fetchPietaListings,
   fetchReapListings,
+  fetchSourceJobs,
   fetchUphealListings,
   mapAshbyPostingToListing,
   mapBambooHrJobToListing,
@@ -258,6 +262,93 @@ describe("mapAshbyPostingToListing", () => {
   });
 });
 
+describe("fetchAshbyBoardListings", () => {
+  test("treats a valid empty board as no current openings", async () => {
+    const jobs = await withMockedFetch(
+      () => new Response(JSON.stringify({ jobs: [], apiVersion: "1" })),
+      () => fetchAshbyBoardListings("gitbook", "GitBook", DEFAULT_BOARD_URLS.gitbook),
+    );
+    expect(jobs).toHaveLength(0);
+  });
+
+  test("still throws when postings are present but none are usable", async () => {
+    await expect(
+      withMockedFetch(
+        () => new Response(JSON.stringify({ jobs: [{ title: "Engineer" }] })),
+        () => fetchAshbyBoardListings("gitbook", "GitBook", DEFAULT_BOARD_URLS.gitbook),
+      ),
+    ).rejects.toThrow(/none were usable/);
+  });
+});
+
+describe("fetchSourceJobs", () => {
+  const previousGitbookJob = buildJobListing({
+    id: "gitbook-abc12345",
+    source: "gitbook",
+    title: "Staff Engineer",
+    url: "https://jobs.ashbyhq.com/GitBook/abc12345",
+    organisation: "GitBook",
+    locationRaw: "Remote",
+    summary: "Engineering",
+    postedDate: "2026-01-01T00:00:00.000Z",
+  });
+
+  const context = {
+    boardUrls: DEFAULT_BOARD_URLS,
+    previousSalaries: new Map<string, string>(),
+    previousPostedDates: new Map<string, string>(),
+  };
+
+  test("keeps previously published roles when a source fails", async () => {
+    const outcome = await withMockedFetch(
+      () => new Response("not json"),
+      () => fetchSourceJobs("gitbook", context, [previousGitbookJob]),
+    );
+    expect(outcome.failed).toBe(true);
+    expect(outcome.jobs).toEqual([previousGitbookJob]);
+  });
+
+  test("returns no roles when an empty board succeeds", async () => {
+    const outcome = await withMockedFetch(
+      () => new Response(JSON.stringify({ jobs: [] })),
+      () => fetchSourceJobs("gitbook", context, [previousGitbookJob]),
+    );
+    expect(outcome.failed).toBe(false);
+    expect(outcome.jobs).toHaveLength(0);
+  });
+
+  for (const sourceId of Object.keys(DEFAULT_BOARD_URLS) as Array<keyof typeof DEFAULT_BOARD_URLS>) {
+    test(`treats an empty ${sourceId} result as a successful empty board`, async () => {
+      const outcome = await withMockedFetch(
+        () => {
+          if (sourceId === "spunout") {
+            return new Response(JSON.stringify({ result: [] }));
+          }
+          if (sourceId === "reap") {
+            return new Response(JSON.stringify({ items: [] }));
+          }
+          if (
+            sourceId === "gitbook" ||
+            sourceId === "clickhouse" ||
+            sourceId === "posthog" ||
+            sourceId === "tem" ||
+            sourceId === "coder" ||
+            sourceId === "pokemon" ||
+            sourceId === "feeld" ||
+            sourceId === "coreweave"
+          ) {
+            return new Response(JSON.stringify({ jobs: [] }));
+          }
+          return new Response("<html><body></body></html>", { headers: { "content-type": "text/html" } });
+        },
+        () => fetchSourceJobs(sourceId, context, []),
+      );
+      expect(outcome.failed).toBe(false);
+      expect(outcome.jobs).toHaveLength(0);
+    });
+  }
+});
+
 describe("BambooHR", () => {
   const posting = {
     id: "89",
@@ -482,13 +573,31 @@ describe("fetchFeeldListings", () => {
     expect(jobs[1]?.locationRaw).toBe("London, United Kingdom");
   });
 
-  test("throws when the Workable API returns no usable listings", async () => {
+  test("returns an empty array when the Workable API has no openings", async () => {
+    const jobs = await withMockedFetch(
+      () => new Response(JSON.stringify({ jobs: [] }), { headers: { "content-type": "application/json" } }),
+      () => fetchFeeldListings("https://feeld.co/careers"),
+    );
+    expect(jobs).toHaveLength(0);
+  });
+
+  test("throws when postings are present but none are usable", async () => {
     await expect(
       withMockedFetch(
-        () => new Response(JSON.stringify({ jobs: [] }), { headers: { "content-type": "application/json" } }),
+        () => new Response(JSON.stringify({ jobs: [{}] }), { headers: { "content-type": "application/json" } }),
         () => fetchFeeldListings("https://feeld.co/careers"),
       ),
-    ).rejects.toThrow(/no usable listings/);
+    ).rejects.toThrow(/none were usable/);
+  });
+});
+
+describe("fetchGreenhouseBoardListings", () => {
+  test("returns an empty array for a valid board with no openings", async () => {
+    const jobs = await withMockedFetch(
+      () => new Response(JSON.stringify({ jobs: [] })),
+      () => fetchGreenhouseBoardListings("pokemon", "The Pokémon Company International", DEFAULT_BOARD_URLS.pokemon),
+    );
+    expect(jobs).toHaveLength(0);
   });
 });
 
@@ -509,6 +618,19 @@ describe("fetchCoreweaveListings", () => {
     expect(jobs.map((j) => j.title)).toContain("Dublin Engineer");
     expect(jobs.map((j) => j.title)).toContain("Europe Role");
     expect(jobs.map((j) => j.title)).not.toContain("US Role");
+  });
+
+  test("returns an empty array when no roles are in Ireland or EMEA", async () => {
+    const mockJson = {
+      jobs: [
+        { id: 1, title: "US Role", absolute_url: "https://example.com/1", location: { name: "New York, USA" }, updated_at: "2026-09-01", first_published: "2026-09-01" },
+      ],
+    };
+    const jobs = await withMockedFetch(
+      () => new Response(JSON.stringify(mockJson)),
+      () => fetchCoreweaveListings("coreweave", "CoreWeave", "https://www.coreweave.com/careers/eu"),
+    );
+    expect(jobs).toHaveLength(0);
   });
 });
 

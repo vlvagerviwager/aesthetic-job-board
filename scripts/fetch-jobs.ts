@@ -33,7 +33,7 @@ export const DEFAULT_BOARD_URLS: Record<SourceId, string> = {
   pieta: "https://www.pieta.ie/careers/#positions",
 };
 
-type BoardUrlSet = Record<SourceId, string>;
+export type BoardUrlSet = Record<SourceId, string>;
 
 async function readBoardUrls(): Promise<BoardUrlSet> {
   try {
@@ -473,11 +473,26 @@ export async function fetchAshbyBoardListings(
   if (Array.isArray(payload.jobs) === false) {
     throw new Error(`Ashby API for ${source} returned no job list (${apiUrl}). The board markup or API may have changed.`);
   }
-  const collectedJobs = collectJobsCapped(payload.jobs ?? [], (posting) =>
+  const postings = payload.jobs ?? [];
+  if (postings.length === 0) {
+    // A board with no live postings still returns HTTP 200 and an empty jobs
+    // array. That is a valid state, not a broken fetch, so it must not fail the
+    // whole refresh (GitBook's own careers page can also keep stale links).
+    console.log(`Ashby board for ${source} currently has no open postings (${apiUrl}).`);
+    return [];
+  }
+  const collectedJobs = collectJobsCapped(postings, (posting) =>
     mapAshbyPostingToListing(posting, source, organisation),
   );
   if (collectedJobs.length === 0) {
-    throw new Error(`Ashby API for ${source} returned no usable listings (${apiUrl}).`);
+    throw new Error(
+      `Ashby API for ${source} returned ${postings.length} postings but none were usable (${apiUrl}). The board markup or API may have changed; check ${boardUrl}.`,
+    );
+  }
+  if (collectedJobs.length < postings.length) {
+    console.warn(
+      `Skipped ${postings.length - collectedJobs.length} of ${postings.length} ${source} Ashby postings without a usable id, title, or URL.`,
+    );
   }
   return collectedJobs;
 }
@@ -618,7 +633,13 @@ export async function fetchBambooHrListings(
     await sleepMilliseconds(DELAY_BETWEEN_PAGES_MS);
   }
   if (collectedJobs.length === 0) {
-    console.log(`BambooHR board for ${source} returned no usable listings (${listUrl}).`);
+    if (listPayload.result.length === 0) {
+      console.log(`BambooHR board for ${source} currently has no open postings (${listUrl}).`);
+    } else {
+      console.warn(
+        `BambooHR board for ${source} returned ${listPayload.result.length} postings but none were usable (${listUrl}).`,
+      );
+    }
   }
   return collectedJobs;
 }
@@ -683,11 +704,18 @@ export async function fetchGreenhouseBoardListings(
   if (Array.isArray(payload.jobs) === false) {
     throw new Error(`Greenhouse API for ${source} returned no job list (${apiUrl}).`);
   }
-  const collectedJobs = collectJobsCapped(payload.jobs ?? [], (job) =>
+  const postings = payload.jobs ?? [];
+  if (postings.length === 0) {
+    console.log(`Greenhouse board for ${source} currently has no open postings (${apiUrl}).`);
+    return [];
+  }
+  const collectedJobs = collectJobsCapped(postings, (job) =>
     mapGreenhouseJobToListing(job, source, organisation),
   );
   if (collectedJobs.length === 0) {
-    throw new Error(`Greenhouse API for ${source} returned no usable listings (${apiUrl}).`);
+    throw new Error(
+      `Greenhouse API for ${source} returned ${postings.length} postings but none were usable (${apiUrl}). The board markup or API may have changed; check ${boardUrl}.`,
+    );
   }
   return collectedJobs;
 }
@@ -816,9 +844,10 @@ async function fetchPublicjobsListings(boardUrl: string): Promise<JobListing[]> 
     const jobCards = cheerioRoot("li.opp-container");
     if (jobCards.length === 0) {
       if (pageIndex === FIRST_PAGE_INDEX) {
-        throw new Error(
-          `Publicjobs returned no listings on the first page (${pageUrl}). The board URL token in ${SOURCES_CONFIG_PATH} may have rotated; open the Publicjobs job board in a browser, copy the fresh listing URL, and update the config.`,
+        console.warn(
+          `Publicjobs returned no listings on the first page (${pageUrl}). The board URL token in ${SOURCES_CONFIG_PATH} may have rotated, or the board may have no open roles; continuing with an empty result.`,
         );
+        return [];
       }
       break;
     }
@@ -892,9 +921,10 @@ async function fetchActivelinkListings(
     const teaserCards = cheerioRoot("article.teaser");
     if (teaserCards.length === 0) {
       if (pageIndex === FIRST_PAGE_INDEX) {
-        throw new Error(
-          `Activelink returned no listings on the first page (${pageUrl}). The site markup may have changed; inspect the vacancies page and update the teaser selectors.`,
+        console.warn(
+          `Activelink returned no listings on the first page (${pageUrl}). The site markup may have changed or the board may have no open roles; continuing with an empty result.`,
         );
+        return [];
       }
       break;
     }
@@ -1091,9 +1121,15 @@ export async function fetchFeeldListings(boardUrl: string): Promise<JobListing[]
   if (Array.isArray(payload.jobs) === false) {
     throw new Error(`Workable API for Feeld returned no job list (${apiUrl}). The board may have changed.`);
   }
+  if (payload.jobs.length === 0) {
+    console.log(`Workable board for Feeld currently has no open postings (${apiUrl}).`);
+    return [];
+  }
   const collectedJobs = collectJobsCapped(payload.jobs, (job) => mapWorkableJobToListing(job, "feeld", "Feeld"));
   if (collectedJobs.length === 0) {
-    throw new Error(`Workable API for Feeld returned no usable listings (${apiUrl}).`);
+    throw new Error(
+      `Workable API for Feeld returned ${payload.jobs.length} postings but none were usable (${apiUrl}). The board may have changed.`,
+    );
   }
   return collectedJobs;
 }
@@ -1117,7 +1153,12 @@ export async function fetchCoreweaveListings(
   if (Array.isArray(payload.jobs) === false) {
     throw new Error(`CoreWeave API returned no job list (${apiUrl}).`);
   }
-  const collectedJobs = collectJobsCapped(payload.jobs ?? [], (job) => {
+  const postings = payload.jobs ?? [];
+  if (postings.length === 0) {
+    console.log(`CoreWeave board currently has no open postings (${apiUrl}).`);
+    return [];
+  }
+  const collectedJobs = collectJobsCapped(postings, (job) => {
     const locationName = (job.location?.name ?? "").toLowerCase();
     const isAllowed = COREWEAVE_ALLOWED_LOCATIONS.some((allowed) => locationName.includes(allowed));
     if (!isAllowed) {
@@ -1126,7 +1167,7 @@ export async function fetchCoreweaveListings(
     return mapGreenhouseJobToListing(job, source, organisation);
   });
   if (collectedJobs.length === 0) {
-    throw new Error(`CoreWeave API returned no Ireland/EMEA listings (${apiUrl}).`);
+    console.log(`CoreWeave board currently has no Ireland/EMEA listings (${apiUrl}).`);
   }
   return collectedJobs;
 }
@@ -1400,7 +1441,7 @@ async function readHiddenIds(): Promise<Set<string>> {
 
 const MIN_EXPECTED_JOBS = 80;
 
-interface FetchContext {
+export interface FetchContext {
   boardUrls: BoardUrlSet;
   previousSalaries: Map<string, string>;
   previousPostedDates: Map<string, string>;
@@ -1457,6 +1498,64 @@ const SOURCE_REGISTRY: Record<SourceId, SourceDefinition> = {
 
 const SOURCE_IDS = Object.keys(SOURCE_REGISTRY) as SourceId[];
 
+function logRefreshWarning(message: string, error?: unknown): void {
+  if (error === undefined) {
+    console.warn(message);
+  } else {
+    console.warn(message, error);
+  }
+  if (process.env.GITHUB_ACTIONS === "true") {
+    // Surface per-source problems as workflow annotations without failing the run.
+    console.log(`::warning title=jobs refresh::${message.replace(/\s+/g, " ")}`);
+  }
+}
+
+function previousJobsForSource(previousJobs: JobListing[], sourceId: SourceId): JobListing[] {
+  return previousJobs.filter((jobEntry) => jobEntry.source === sourceId);
+}
+
+export interface SourceFetchOutcome {
+  jobs: JobListing[];
+  failed: boolean;
+}
+
+/**
+ * Fetches one source in isolation so a single broken or empty board cannot
+ * abort the whole refresh. If the source fails, keep the roles we already
+ * published for it instead of silently dropping them from the payload.
+ */
+export async function fetchSourceJobs(
+  sourceId: SourceId,
+  context: FetchContext,
+  previousJobs: JobListing[],
+): Promise<SourceFetchOutcome> {
+  const source = SOURCE_REGISTRY[sourceId];
+  const previousSourceJobs = previousJobsForSource(previousJobs, sourceId);
+  try {
+    const jobs = await source.fetchJobs(context);
+    if (jobs.length === 0 && previousSourceJobs.length > 0) {
+      logRefreshWarning(
+        `${source.label} returned no listings; dropping ${previousSourceJobs.length} previously published role(s).`,
+      );
+    }
+    return { jobs, failed: false };
+  } catch (error) {
+    const errorDetail = error instanceof Error ? error.message : String(error);
+    if (previousSourceJobs.length === 0) {
+      logRefreshWarning(
+        `${source.label} could not be fetched and has no previously published roles; continuing without it. ${errorDetail}`,
+        error,
+      );
+      return { jobs: [], failed: true };
+    }
+    logRefreshWarning(
+      `${source.label} could not be fetched; keeping ${previousSourceJobs.length} previously published role(s). ${errorDetail}`,
+      error,
+    );
+    return { jobs: previousSourceJobs, failed: true };
+  }
+}
+
 async function mainFetch(): Promise<void> {
   const boardUrls = await readBoardUrls();
   const previousJobs = await readPreviousPayloadJobs();
@@ -1466,7 +1565,15 @@ async function mainFetch(): Promise<void> {
     previousPostedDates: new Map(previousJobs.map((jobEntry) => [jobEntry.id, jobEntry.postedDate])),
   };
   const hiddenIds = await readHiddenIds();
-  const jobsBySource = await Promise.all(SOURCE_IDS.map((sourceId) => SOURCE_REGISTRY[sourceId].fetchJobs(context)));
+  const sourceOutcomes = await Promise.all(
+    SOURCE_IDS.map((sourceId) => fetchSourceJobs(sourceId, context, previousJobs)),
+  );
+  if (sourceOutcomes.every((outcome) => outcome.failed)) {
+    throw new Error(
+      `Every source failed to fetch. Refusing to overwrite ${JOBS_PAYLOAD_PATH}; check the per-source errors above.`,
+    );
+  }
+  const jobsBySource = sourceOutcomes.map((outcome) => outcome.jobs);
   const combinedJobs: JobListing[] = jobsBySource.flat().map((jobEntry) => ({
     ...jobEntry,
     hidden: hiddenIds.has(jobEntry.id),
